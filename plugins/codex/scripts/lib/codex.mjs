@@ -46,6 +46,14 @@ import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
+const READ_ONLY_PERMISSION_PROFILE = "github-review";
+const READ_ONLY_GITHUB_INSTRUCTIONS = [
+  "GitHub access in this thread is read-only.",
+  "You may use gh only to inspect GitHub state, including read-only gh api requests.",
+  "Never create, edit, comment, review, approve, close, merge, rerun, cancel, dispatch, upload, delete, or otherwise mutate GitHub state.",
+  "Do not use git commands that contact remotes.",
+  "If the task requires a GitHub mutation, report that it was not performed."
+].join(" ");
 const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 const EXTERNAL_AGENT_IMPORT_COMPLETED = "externalAgentConfig/import/completed";
@@ -59,13 +67,30 @@ function cleanCodexStderr(stderr) {
     .join("\n");
 }
 
+function buildThreadSecurityParams(options = {}) {
+  const sandbox = options.sandbox ?? "read-only";
+  if (sandbox !== "read-only") {
+    return { sandbox };
+  }
+
+  const existingInstructions =
+    typeof options.developerInstructions === "string" ? options.developerInstructions.trim() : "";
+  return {
+    config: {
+      ...(options.config ?? {}),
+      default_permissions: READ_ONLY_PERMISSION_PROFILE
+    },
+    developerInstructions: [existingInstructions, READ_ONLY_GITHUB_INSTRUCTIONS].filter(Boolean).join("\n\n")
+  };
+}
+
 /** @returns {ThreadStartParams} */
 function buildThreadParams(cwd, options = {}) {
   return {
     cwd,
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
-    sandbox: options.sandbox ?? "read-only",
+    ...buildThreadSecurityParams(options),
     serviceName: SERVICE_NAME,
     ephemeral: options.ephemeral ?? true
   };
@@ -78,7 +103,7 @@ function buildResumeParams(threadId, cwd, options = {}) {
     cwd,
     model: options.model ?? null,
     approvalPolicy: options.approvalPolicy ?? "never",
-    sandbox: options.sandbox ?? "read-only"
+    ...buildThreadSecurityParams(options)
   };
 }
 

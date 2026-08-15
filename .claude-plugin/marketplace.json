@@ -1,19 +1,19 @@
 {
-  "name": "openai-codex",
+  "name": "local-openai-codex",
   "owner": {
-    "name": "OpenAI"
+    "name": "Local derivative of OpenAI"
   },
   "metadata": {
-    "description": "Codex plugins to use in Claude Code for delegation and code review.",
-    "version": "1.0.6"
+    "description": "Local Codex plugin for Claude Code with read-only GitHub API access.",
+    "version": "1.0.6-local.1"
   },
   "plugins": [
     {
       "name": "codex",
       "description": "Use Codex from Claude Code to review code or delegate tasks.",
-      "version": "1.0.6",
+      "version": "1.0.6-local.1",
       "author": {
-        "name": "OpenAI"
+        "name": "Local derivative of OpenAI"
       },
       "source": "./plugins/codex"
     }

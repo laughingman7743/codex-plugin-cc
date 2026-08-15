@@ -157,6 +157,32 @@ test("review renders a no-findings result from app-server review/start", () => {
   assert.match(result.stdout, /No material issues found/);
 });
 
+test("review uses the read-only GitHub permission profile without a legacy sandbox override", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+
+  const result = run("node", [SCRIPT, "review"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal("sandbox" in fakeState.lastThreadStart, false);
+  assert.deepEqual(fakeState.lastThreadStart.config, {
+    default_permissions: "github-review"
+  });
+  assert.match(fakeState.lastThreadStart.developerInstructions, /GitHub access in this thread is read-only/);
+  assert.match(fakeState.lastThreadStart.developerInstructions, /Never create, edit, comment, review, approve/);
+});
+
 test("task runs when the active provider does not require OpenAI login", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
@@ -173,6 +199,29 @@ test("task runs when the active provider does not require OpenAI login", () => {
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Handled the requested task/);
+});
+
+test("read-only task uses the GitHub permission profile", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const result = run("node", [SCRIPT, "task", "inspect PR metadata"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal("sandbox" in fakeState.lastThreadStart, false);
+  assert.deepEqual(fakeState.lastThreadStart.config, {
+    default_permissions: "github-review"
+  });
+  assert.match(fakeState.lastThreadStart.developerInstructions, /GitHub access in this thread is read-only/);
 });
 
 test("task runs without auth preflight so Codex can refresh an expired session", () => {
@@ -501,6 +550,12 @@ test("task --resume-last resumes the latest persisted task thread", () => {
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "Resumed the prior run.\nFollow-up prompt accepted.\n");
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal("sandbox" in fakeState.lastThreadResume, false);
+  assert.deepEqual(fakeState.lastThreadResume.config, {
+    default_permissions: "github-review"
+  });
+  assert.match(fakeState.lastThreadResume.developerInstructions, /GitHub access in this thread is read-only/);
 });
 
 test("task-resume-candidate returns the latest rescue thread from the current session", () => {
@@ -714,6 +769,10 @@ test("write task output focuses on the Codex result without generic follow-up hi
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(fakeState.lastThreadStart.sandbox, "workspace-write");
+  assert.equal("config" in fakeState.lastThreadStart, false);
+  assert.equal("developerInstructions" in fakeState.lastThreadStart, false);
 });
 
 test("task --resume acts like --resume-last without leaking the flag into the prompt", () => {
