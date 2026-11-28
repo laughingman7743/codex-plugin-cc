@@ -1,6 +1,6 @@
 {
   "name": "codex",
-  "version": "1.0.6-local.1",
+  "version": "1.0.6-local.2",
   "description": "Use Codex from Claude Code to review code or delegate tasks.",
   "author": {
     "name": "Local derivative of OpenAI"
