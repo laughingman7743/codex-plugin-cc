@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
+import { listJobs, readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -99,17 +99,19 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
+    withStateLock(workspaceRoot, () => {
+      upsertJob(workspaceRoot, patch);
 
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (!fs.existsSync(jobFile)) {
-      return;
-    }
+      const jobFile = resolveJobFile(workspaceRoot, jobId);
+      if (!fs.existsSync(jobFile)) {
+        return;
+      }
 
-    const storedJob = readJobFile(jobFile);
-    writeJobFile(workspaceRoot, jobId, {
-      ...storedJob,
-      ...patch
+      const storedJob = readJobFile(jobFile);
+      writeJobFile(workspaceRoot, jobId, {
+        ...storedJob,
+        ...patch
+      });
     });
   };
 }
@@ -136,32 +138,116 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
   if (!fs.existsSync(jobFile)) {
     return null;
   }
-  return readJobFile(jobFile);
+  try {
+    return readJobFile(jobFile);
+  } catch {
+    return null;
+  }
+}
+
+export function isActiveJobStatus(status) {
+  return status === "queued" || status === "running";
+}
+
+/**
+ * Mark a job as failed, but only while it is still queued/running and (when
+ * `expectedPid` is given) still owned by that process. Returns true when the
+ * job was updated. This never overwrites a completed, failed, or cancelled
+ * result recorded by another process.
+ */
+export function markJobFailedIfStillActive(workspaceRoot, jobId, { reason, expectedPid = null } = {}) {
+  return withStateLock(workspaceRoot, () => {
+    const indexed = listJobs(workspaceRoot).find((job) => job.id === jobId) ?? null;
+    const stored = readStoredJobOrNull(workspaceRoot, jobId);
+    const current = indexed ?? stored;
+    if (!current || !isActiveJobStatus(current.status)) {
+      return false;
+    }
+    if (expectedPid != null && current.pid !== expectedPid) {
+      return false;
+    }
+
+    const completedAt = nowIso();
+    const errorMessage = String(reason ?? "Codex job ended without recording a result.");
+    if (stored) {
+      writeJobFile(workspaceRoot, jobId, {
+        ...stored,
+        status: "failed",
+        phase: "failed",
+        pid: null,
+        errorMessage,
+        completedAt
+      });
+    }
+    upsertJob(workspaceRoot, {
+      id: jobId,
+      status: "failed",
+      phase: "failed",
+      pid: null,
+      errorMessage,
+      completedAt
+    });
+    appendLogLine(current.logFile ?? stored?.logFile ?? null, `Failed: ${errorMessage}`);
+    return true;
+  });
 }
 
 export async function runTrackedJob(job, runner, options = {}) {
+  const logFile = options.logFile ?? job.logFile ?? null;
   const runningRecord = {
     ...job,
     status: "running",
     startedAt: nowIso(),
     phase: "starting",
     pid: process.pid,
-    logFile: options.logFile ?? job.logFile ?? null
+    logFile
   };
-  writeJobFile(job.workspaceRoot, job.id, runningRecord);
-  upsertJob(job.workspaceRoot, runningRecord);
+  withStateLock(job.workspaceRoot, () => {
+    writeJobFile(job.workspaceRoot, job.id, runningRecord);
+    upsertJob(job.workspaceRoot, runningRecord);
+  });
 
+  let execution;
   try {
-    const execution = await runner();
-    const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
+    execution = await runner();
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
     const completedAt = nowIso();
+    withStateLock(job.workspaceRoot, () => {
+      const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
+      writeJobFile(job.workspaceRoot, job.id, {
+        ...existing,
+        status: "failed",
+        phase: "failed",
+        errorMessage,
+        pid: null,
+        completedAt,
+        logFile: logFile ?? existing.logFile ?? null
+      });
+      upsertJob(job.workspaceRoot, {
+        id: job.id,
+        status: "failed",
+        phase: "failed",
+        pid: null,
+        errorMessage,
+        completedAt
+      });
+    });
+    appendLogLine(logFile, `Failed: ${errorMessage}`);
+    throw error;
+  }
+
+  const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
+  const phase = completionStatus === "completed" ? "done" : "failed";
+  const completedAt = nowIso();
+  withStateLock(job.workspaceRoot, () => {
     writeJobFile(job.workspaceRoot, job.id, {
       ...runningRecord,
       status: completionStatus,
       threadId: execution.threadId ?? null,
       turnId: execution.turnId ?? null,
       pid: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
+      phase,
       completedAt,
       result: execution.payload,
       rendered: execution.rendered
@@ -172,33 +258,11 @@ export async function runTrackedJob(job, runner, options = {}) {
       threadId: execution.threadId ?? null,
       turnId: execution.turnId ?? null,
       summary: execution.summary,
-      phase: completionStatus === "completed" ? "done" : "failed",
+      phase,
       pid: null,
       completedAt
     });
-    appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
-    return execution;
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
-    const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...existing,
-      status: "failed",
-      phase: "failed",
-      errorMessage,
-      pid: null,
-      completedAt,
-      logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: "failed",
-      phase: "failed",
-      pid: null,
-      errorMessage,
-      completedAt
-    });
-    throw error;
-  }
+  });
+  appendLogBlock(logFile, "Final output", execution.rendered);
+  return execution;
 }
