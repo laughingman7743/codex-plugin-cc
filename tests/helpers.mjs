@@ -4,6 +4,21 @@ import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
 
+// Tests must not inherit the plugin runtime of the Claude Code session that
+// launched them (session id, plugin data dir, broker endpoint, ...).
+for (const name of [
+  "CLAUDE_PLUGIN_DATA",
+  "CLAUDE_ENV_FILE",
+  "CODEX_COMPANION_SESSION_ID",
+  "CODEX_COMPANION_TRANSCRIPT_PATH",
+  "CODEX_COMPANION_APP_SERVER_ENDPOINT",
+  "CODEX_COMPANION_APP_SERVER_PID_FILE",
+  "CODEX_COMPANION_APP_SERVER_LOG_FILE",
+  "CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS"
+]) {
+  delete process.env[name];
+}
+
 export function makeTempDir(prefix = "codex-plugin-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
