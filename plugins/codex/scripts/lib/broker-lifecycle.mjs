@@ -6,11 +6,31 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { resolveStateDir } from "./state.mjs";
+import { resolveStateDir, resolveStateRoot } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
-const BROKER_STATE_FILE = "broker.json";
+export const BROKER_IDLE_TIMEOUT_ENV = "CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS";
+const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
+const SHARED_BROKER_STATE_FILE = "broker.json";
+
+/**
+ * Brokers are scoped to one Claude session per workspace. A shared broker
+ * let one session's SessionEnd hook shut down the runtime that another
+ * session's in-flight jobs were streaming through. The legacy shared file is
+ * only used when no session id is known (for example outside Claude Code).
+ */
+export function resolveBrokerSessionId(sessionId = undefined, env = process.env) {
+  const value = sessionId === undefined ? env?.[SESSION_ID_ENV] : sessionId;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function brokerStateFileName(sessionId) {
+  if (!sessionId) {
+    return SHARED_BROKER_STATE_FILE;
+  }
+  return `broker-${sessionId.replace(/[^A-Za-z0-9._-]+/g, "_")}.json`;
+}
 
 export function createBrokerSessionDir(prefix = "cxc-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -40,9 +60,16 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
   return false;
 }
 
-export async function sendBrokerShutdown(endpoint) {
+export async function sendBrokerShutdown(endpoint, timeoutMs = 1000) {
   await new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
+    // Never let an unresponsive broker stall the SessionEnd hook.
+    const timer = setTimeout(() => {
+      socket.destroy();
+      resolve();
+    }, timeoutMs);
+    timer.unref?.();
+    socket.on("close", () => clearTimeout(timer));
     socket.setEncoding("utf8");
     socket.on("connect", () => {
       socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
@@ -56,9 +83,13 @@ export async function sendBrokerShutdown(endpoint) {
   });
 }
 
-export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env }) {
+export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, stateFile = null, env = process.env }) {
   const logFd = fs.openSync(logFile, "a");
-  const child = spawn(process.execPath, [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile], {
+  const args = [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile];
+  if (stateFile) {
+    args.push("--state-file", stateFile);
+  }
+  const child = spawn(process.execPath, args, {
     cwd,
     env,
     detached: true,
@@ -69,12 +100,11 @@ export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile
   return child;
 }
 
-function resolveBrokerStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), BROKER_STATE_FILE);
+export function resolveBrokerStateFile(cwd, sessionId = undefined) {
+  return path.join(resolveStateDir(cwd), brokerStateFileName(resolveBrokerSessionId(sessionId)));
 }
 
-export function loadBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
+function readBrokerStateFile(stateFile) {
   if (!fs.existsSync(stateFile)) {
     return null;
   }
@@ -86,16 +116,73 @@ export function loadBrokerSession(cwd) {
   }
 }
 
-export function saveBrokerSession(cwd, session) {
-  const stateDir = resolveStateDir(cwd);
-  fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
+export function loadBrokerSession(cwd, sessionId = undefined) {
+  return readBrokerStateFile(resolveBrokerStateFile(cwd, sessionId));
 }
 
-export function clearBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
-  if (fs.existsSync(stateFile)) {
+export function saveBrokerSession(cwd, session, sessionId = undefined) {
+  const stateDir = resolveStateDir(cwd);
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(resolveBrokerStateFile(cwd, sessionId), `${JSON.stringify(session, null, 2)}\n`, "utf8");
+}
+
+export function clearBrokerSession(cwd, sessionId = undefined) {
+  removeBrokerStateFile(resolveBrokerStateFile(cwd, sessionId));
+}
+
+function removeBrokerStateFile(stateFile) {
+  try {
     fs.unlinkSync(stateFile);
+  } catch {
+    // Ignore files that were already removed.
+  }
+}
+
+/**
+ * List every broker owned by `sessionId` across all workspaces (including git
+ * worktrees, which each get their own state directory).
+ */
+export function listSessionBrokerStates(sessionId) {
+  const resolved = resolveBrokerSessionId(sessionId);
+  if (!resolved) {
+    return [];
+  }
+  const fileName = brokerStateFileName(resolved);
+  let entries;
+  try {
+    entries = fs.readdirSync(resolveStateRoot());
+  } catch {
+    return [];
+  }
+
+  const brokers = [];
+  for (const entry of entries) {
+    const stateFile = path.join(resolveStateRoot(), entry, fileName);
+    const session = readBrokerStateFile(stateFile);
+    if (session) {
+      brokers.push({ stateFile, session });
+    }
+  }
+  return brokers;
+}
+
+/**
+ * Shut down one broker and remove its runtime files and state file.
+ */
+export async function shutdownBroker(stateFile, session, options = {}) {
+  if (session?.endpoint) {
+    await sendBrokerShutdown(session.endpoint);
+  }
+  teardownBrokerSession({
+    endpoint: session?.endpoint ?? null,
+    pidFile: session?.pidFile ?? null,
+    logFile: session?.logFile ?? null,
+    sessionDir: session?.sessionDir ?? null,
+    pid: session?.pid ?? null,
+    killProcess: options.killProcess ?? null
+  });
+  if (stateFile) {
+    removeBrokerStateFile(stateFile);
   }
 }
 
@@ -111,7 +198,9 @@ async function isBrokerEndpointReady(endpoint) {
 }
 
 export async function ensureBrokerSession(cwd, options = {}) {
-  const existing = loadBrokerSession(cwd);
+  const sessionId = resolveBrokerSessionId(options.sessionId, options.env ?? process.env);
+  const brokerStateFile = resolveBrokerStateFile(cwd, sessionId);
+  const existing = loadBrokerSession(cwd, sessionId);
   if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
     return existing;
   }
@@ -125,7 +214,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
       pid: existing.pid ?? null,
       killProcess: options.killProcess ?? null
     });
-    clearBrokerSession(cwd);
+    clearBrokerSession(cwd, sessionId);
   }
 
   const sessionDir = createBrokerSessionDir();
@@ -143,6 +232,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
     endpoint,
     pidFile,
     logFile,
+    stateFile: brokerStateFile,
     env: options.env ?? process.env
   });
 
@@ -164,9 +254,11 @@ export async function ensureBrokerSession(cwd, options = {}) {
     pidFile,
     logFile,
     sessionDir,
-    pid: child.pid ?? null
+    pid: child.pid ?? null,
+    cwd,
+    ...(sessionId ? { sessionId } : {})
   };
-  saveBrokerSession(cwd, session);
+  saveBrokerSession(cwd, session, sessionId);
   return session;
 }
 

@@ -10,6 +10,29 @@ import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
+const IDLE_TIMEOUT_ENV = "CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS";
+const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+
+function resolveIdleTimeoutMs(value) {
+  const parsed = Number.parseInt(String(value ?? ""), 10);
+  // 0 disables the idle shutdown; invalid values fall back to the default.
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_IDLE_TIMEOUT_MS;
+}
+
+function removeOwnStateFile(stateFile) {
+  if (!stateFile) {
+    return;
+  }
+  try {
+    const session = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    // Only remove the state file while it still describes this broker.
+    if (session?.pid === process.pid) {
+      fs.unlinkSync(stateFile);
+    }
+  } catch {
+    // Ignore missing or unreadable state files.
+  }
+}
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -48,11 +71,13 @@ function writePidFile(pidFile) {
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
   if (subcommand !== "serve") {
-    throw new Error("Usage: node scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>]");
+    throw new Error(
+      "Usage: node scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>] [--state-file <path>] [--idle-timeout-ms <ms>]"
+    );
   }
 
   const { options } = parseArgs(argv, {
-    valueOptions: ["cwd", "pid-file", "endpoint"]
+    valueOptions: ["cwd", "pid-file", "endpoint", "state-file", "idle-timeout-ms"]
   });
 
   if (!options.endpoint) {
@@ -63,6 +88,8 @@ async function main() {
   const endpoint = String(options.endpoint);
   const listenTarget = parseBrokerEndpoint(endpoint);
   const pidFile = options["pid-file"] ? path.resolve(options["pid-file"]) : null;
+  const stateFile = options["state-file"] ? path.resolve(options["state-file"]) : null;
+  const idleTimeoutMs = resolveIdleTimeoutMs(options["idle-timeout-ms"] ?? process.env[IDLE_TIMEOUT_ENV]);
   writePidFile(pidFile);
 
   const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
@@ -70,6 +97,8 @@ async function main() {
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
   const sockets = new Set();
+  let shuttingDown = false;
+  let idleTimer = null;
 
   function clearSocketOwnership(socket) {
     if (activeRequestSocket === socket) {
@@ -100,6 +129,9 @@ async function main() {
   }
 
   async function shutdown(server) {
+    shuttingDown = true;
+    clearIdleTimer();
+    removeOwnStateFile(stateFile);
     for (const socket of sockets) {
       socket.end();
     }
@@ -113,10 +145,51 @@ async function main() {
     }
   }
 
+  function clearIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  // Exit once no client has been connected for the idle timeout. Clients keep
+  // their socket open for the whole turn, so an in-flight job keeps the broker
+  // alive. This also reaps brokers whose session or worktree went away without
+  // a SessionEnd teardown.
+  function scheduleIdleShutdown() {
+    clearIdleTimer();
+    if (shuttingDown || idleTimeoutMs === 0 || sockets.size > 0) {
+      return;
+    }
+    idleTimer = setTimeout(async () => {
+      idleTimer = null;
+      if (sockets.size > 0 || shuttingDown) {
+        return;
+      }
+      process.stderr.write(`Shutting down idle Codex broker after ${idleTimeoutMs}ms without clients.\n`);
+      await shutdown(server);
+      process.exit(0);
+    }, idleTimeoutMs);
+  }
+
   appClient.setNotificationHandler(routeNotification);
+
+  // If the underlying app-server dies, connected clients would otherwise wait
+  // forever for turn notifications. Close everything so they fail fast.
+  appClient.exitPromise.then(async () => {
+    if (shuttingDown) {
+      return;
+    }
+    process.stderr.write(
+      `codex app-server exited; shutting down broker.${appClient.exitError?.message ? ` ${appClient.exitError.message}` : ""}\n`
+    );
+    await shutdown(server);
+    process.exit(1);
+  });
 
   const server = net.createServer((socket) => {
     sockets.add(socket);
+    clearIdleTimer();
     socket.setEncoding("utf8");
     let buffer = "";
 
@@ -225,11 +298,13 @@ async function main() {
     socket.on("close", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      scheduleIdleShutdown();
     });
 
     socket.on("error", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      scheduleIdleShutdown();
     });
   });
 
@@ -243,7 +318,9 @@ async function main() {
     process.exit(0);
   });
 
-  server.listen(listenTarget.path);
+  server.listen(listenTarget.path, () => {
+    scheduleIdleShutdown();
+  });
 }
 
 main().catch((error) => {

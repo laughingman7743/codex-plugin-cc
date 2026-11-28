@@ -7,13 +7,16 @@ import { terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
   clearBrokerSession,
+  listSessionBrokerStates,
   LOG_FILE_ENV,
   loadBrokerSession,
   PID_FILE_ENV,
+  resolveBrokerSessionId,
   sendBrokerShutdown,
+  shutdownBroker,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
-import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
+import { resolveStateFile, updateState } from "./lib/state.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -39,38 +42,29 @@ function appendEnvVar(name, value) {
   fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
 }
 
-function cleanupSessionJobs(cwd, sessionId) {
-  if (!cwd || !sessionId) {
+function cleanupSessionJobs(workspace, sessionId) {
+  if (!workspace || !sessionId) {
     return;
   }
 
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const stateFile = resolveStateFile(workspaceRoot);
-  if (!fs.existsSync(stateFile)) {
+  if (!fs.existsSync(resolveStateFile(workspace))) {
     return;
   }
 
-  const state = loadState(workspaceRoot);
-  const removedJobs = state.jobs.filter((job) => job.sessionId === sessionId);
-  if (removedJobs.length === 0) {
-    return;
-  }
-
-  for (const job of removedJobs) {
-    const stillRunning = job.status === "queued" || job.status === "running";
-    if (!stillRunning) {
-      continue;
+  updateState(workspace, (state) => {
+    const removedJobs = state.jobs.filter((job) => job.sessionId === sessionId);
+    for (const job of removedJobs) {
+      const stillRunning = job.status === "queued" || job.status === "running";
+      if (!stillRunning) {
+        continue;
+      }
+      try {
+        terminateProcessTree(job.pid ?? Number.NaN);
+      } catch {
+        // Ignore teardown failures during session shutdown.
+      }
     }
-    try {
-      terminateProcessTree(job.pid ?? Number.NaN);
-    } catch {
-      // Ignore teardown failures during session shutdown.
-    }
-  }
-
-  saveState(workspaceRoot, {
-    ...state,
-    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
+    state.jobs = state.jobs.filter((job) => job.sessionId !== sessionId);
   });
 }
 
@@ -80,10 +74,11 @@ function handleSessionStart(input) {
   appendEnvVar(PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]);
 }
 
-async function handleSessionEnd(input) {
-  const cwd = input.cwd || process.cwd();
+async function handleLegacySessionEnd(cwd, sessionId) {
+  // No session id is known: keep the original behavior of tearing down the
+  // workspace's shared broker.
   const brokerSession =
-    loadBrokerSession(cwd) ??
+    loadBrokerSession(cwd, null) ??
     (process.env[BROKER_ENDPOINT_ENV]
       ? {
           endpoint: process.env[BROKER_ENDPOINT_ENV],
@@ -92,25 +87,46 @@ async function handleSessionEnd(input) {
         }
       : null);
   const brokerEndpoint = brokerSession?.endpoint ?? null;
-  const pidFile = brokerSession?.pidFile ?? null;
-  const logFile = brokerSession?.logFile ?? null;
-  const sessionDir = brokerSession?.sessionDir ?? null;
-  const pid = brokerSession?.pid ?? null;
 
   if (brokerEndpoint) {
     await sendBrokerShutdown(brokerEndpoint);
   }
 
-  cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
+  cleanupSessionJobs(cwd, sessionId);
   teardownBrokerSession({
     endpoint: brokerEndpoint,
-    pidFile,
-    logFile,
-    sessionDir,
-    pid,
+    pidFile: brokerSession?.pidFile ?? null,
+    logFile: brokerSession?.logFile ?? null,
+    sessionDir: brokerSession?.sessionDir ?? null,
+    pid: brokerSession?.pid ?? null,
     killProcess: terminateProcessTree
   });
-  clearBrokerSession(cwd);
+  clearBrokerSession(cwd, null);
+}
+
+async function handleSessionEnd(input) {
+  const cwd = input.cwd || process.cwd();
+  const sessionId = resolveBrokerSessionId(input.session_id || process.env[SESSION_ID_ENV] || null);
+  if (!sessionId) {
+    await handleLegacySessionEnd(cwd, null);
+    return;
+  }
+
+  // Only tear down brokers owned by the ending session. Other Claude sessions
+  // in the same workspace keep their own brokers and in-flight jobs. Brokers
+  // the session started in other workspaces (e.g. git worktrees) are included.
+  const brokers = listSessionBrokerStates(sessionId);
+  const workspaces = new Set([cwd]);
+  for (const { stateFile, session } of brokers) {
+    if (session?.cwd) {
+      workspaces.add(session.cwd);
+    }
+    await shutdownBroker(stateFile, session, { killProcess: terminateProcessTree });
+  }
+
+  for (const workspace of workspaces) {
+    cleanupSessionJobs(workspace, sessionId);
+  }
 }
 
 async function main() {
