@@ -41,7 +41,7 @@ import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
-import { loadBrokerSession } from "./broker-lifecycle.mjs";
+import { loadBrokerSession, resolveBrokerSessionId } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
@@ -332,6 +332,9 @@ function createTurnCaptureState(threadId, options = {}) {
     resolveCompletion = resolve;
     rejectCompletion = reject;
   });
+  // The completion may be rejected before anyone awaits it (for example when
+  // the connection drops while turn/start is still in flight).
+  completion.catch(() => {});
 
   return {
     threadId,
@@ -604,6 +607,21 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     }
 
     applyTurnNotification(state, message);
+  });
+
+  // Without this, a dropped app-server or broker connection leaves the
+  // completion promise pending forever: the event loop drains and the process
+  // exits 0 without recording any job result.
+  client.exitPromise.then(() => {
+    if (state.completed) {
+      return;
+    }
+    const cause = client.exitError?.message ? `: ${client.exitError.message}` : ".";
+    state.rejectCompletion(
+      new Error(
+        `Codex app-server connection (${client.transport}) closed before the turn completed${cause}`
+      )
+    );
   });
 
   try {
@@ -929,7 +947,8 @@ export function getCodexAvailability(cwd) {
 }
 
 export function getSessionRuntimeStatus(env = process.env, cwd = process.cwd()) {
-  const endpoint = env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
+  const endpoint =
+    env?.[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd, resolveBrokerSessionId(undefined, env ?? process.env))?.endpoint ?? null;
   if (endpoint) {
     return {
       mode: "shared",
@@ -982,7 +1001,7 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
+export async function interruptAppServerTurn(cwd, { threadId, turnId, sessionId = undefined }) {
   if (!threadId || !turnId) {
     return {
       attempted: false,
@@ -1004,7 +1023,7 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true, brokerSessionId: sessionId });
     await client.request("turn/interrupt", { threadId, turnId });
     return {
       attempted: true,

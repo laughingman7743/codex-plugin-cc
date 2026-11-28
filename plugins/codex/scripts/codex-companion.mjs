@@ -32,6 +32,7 @@ import {
   listJobs,
   setConfig,
   upsertJob,
+  withStateLock,
   writeJobFile
 } from "./lib/state.mjs";
 import {
@@ -48,6 +49,7 @@ import {
   createJobProgressUpdater,
   createJobRecord,
   createProgressReporter,
+  markJobFailedIfStillActive,
   nowIso,
   runTrackedJob,
   SESSION_ID_ENV
@@ -835,6 +837,35 @@ async function handleTransfer(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
+/**
+ * Last-resort guard for detached workers: if the process ends while its job is
+ * still recorded as queued/running under this pid, record a failure instead of
+ * leaving the job "running" forever. Cancelled or finished jobs are untouched.
+ */
+function installWorkerExitGuard(workspaceRoot, jobId) {
+  const markFailed = (reason) => {
+    try {
+      markJobFailedIfStillActive(workspaceRoot, jobId, {
+        expectedPid: process.pid,
+        reason
+      });
+    } catch {
+      // Never throw from an exit path.
+    }
+  };
+
+  process.on("exit", (code) => {
+    markFailed(`Codex worker exited (code ${code}) without recording a result.`);
+  });
+
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+    process.on(signal, () => {
+      markFailed(`Codex worker was terminated by ${signal}.`);
+      process.exit(128 + (signal === "SIGHUP" ? 1 : signal === "SIGINT" ? 2 : 15));
+    });
+  }
+}
+
 async function handleTaskWorker(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "job-id"]
@@ -855,6 +886,8 @@ async function handleTaskWorker(argv) {
   if (!request || typeof request !== "object") {
     throw new Error(`Stored job ${options["job-id"]} is missing its task request payload.`);
   }
+
+  installWorkerExitGuard(workspaceRoot, storedJob.id);
 
   const { logFile, progress } = createTrackedProgress(
     {
@@ -940,6 +973,7 @@ function handleTaskResumeCandidate(argv) {
   const payload = {
     available: Boolean(candidate),
     sessionId,
+    cwd,
     candidate:
       candidate == null
         ? null
@@ -973,7 +1007,11 @@ async function handleCancel(argv) {
   const threadId = existing.threadId ?? job.threadId ?? null;
   const turnId = existing.turnId ?? job.turnId ?? null;
 
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
+  const interrupt = await interruptAppServerTurn(workspaceRoot, {
+    threadId,
+    turnId,
+    sessionId: job.sessionId ?? existing.sessionId ?? null
+  });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,
@@ -996,18 +1034,20 @@ async function handleCancel(argv) {
     errorMessage: "Cancelled by user."
   };
 
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
-  });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
+  withStateLock(workspaceRoot, () => {
+    writeJobFile(workspaceRoot, job.id, {
+      ...(readStoredJob(workspaceRoot, job.id) ?? existing),
+      ...nextJob,
+      cancelledAt: completedAt
+    });
+    upsertJob(workspaceRoot, {
+      id: job.id,
+      status: "cancelled",
+      phase: "cancelled",
+      pid: null,
+      errorMessage: "Cancelled by user.",
+      completedAt
+    });
   });
 
   const payload = {

@@ -1,8 +1,8 @@
 import fs from "node:fs";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
-import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
+import { findJobWorkspace, getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
+import { isActiveJobStatus, markJobFailedIfStillActive, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 export const DEFAULT_MAX_STATUS_JOBS = 8;
@@ -210,10 +210,85 @@ function matchJobReference(jobs, reference, predicate = () => true) {
   throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
 }
 
+function readProcessCommandLine(pid) {
+  if (process.platform !== "linux") {
+    return null;
+  }
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns false only when the job's recorded process is known to be gone:
+ * the pid no longer exists, or (on Linux) it was reused by an unrelated
+ * process that is not a codex-companion command.
+ */
+export function isJobProcessAlive(job) {
+  const pid = job?.pid;
+  if (!Number.isFinite(pid) || pid <= 0) {
+    return true;
+  }
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error?.code !== "EPERM") {
+      return false;
+    }
+  }
+  const commandLine = readProcessCommandLine(pid);
+  if (commandLine == null) {
+    return true;
+  }
+  return commandLine.includes("codex-companion") || commandLine.includes(job.id);
+}
+
+/**
+ * Mark queued/running jobs whose worker process has disappeared as failed so
+ * that status, result, and `status --wait` stop treating them as active.
+ */
+export function reconcileOrphanedJobs(workspaceRoot, jobs) {
+  let changed = false;
+  for (const job of jobs) {
+    if (!isActiveJobStatus(job.status) || isJobProcessAlive(job)) {
+      continue;
+    }
+    const updated = markJobFailedIfStillActive(workspaceRoot, job.id, {
+      expectedPid: job.pid,
+      reason: `Codex worker process ${job.pid} exited without recording a result.`
+    });
+    changed = changed || updated;
+  }
+  return changed ? listJobs(workspaceRoot) : jobs;
+}
+
+function listReconciledJobs(workspaceRoot) {
+  return reconcileOrphanedJobs(workspaceRoot, listJobs(workspaceRoot));
+}
+
+/**
+ * Resolve the workspace whose state tracks `reference`. Falls back to other
+ * workspaces (e.g. sibling git worktrees) only for an exact job id that the
+ * local workspace does not know about.
+ */
+export function resolveJobWorkspace(cwd, reference) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  if (!reference) {
+    return workspaceRoot;
+  }
+  const localJobs = listJobs(workspaceRoot);
+  if (localJobs.some((job) => job.id === reference || job.id.startsWith(reference))) {
+    return workspaceRoot;
+  }
+  return findJobWorkspace(workspaceRoot, reference) ?? workspaceRoot;
+}
+
 export function buildStatusSnapshot(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options));
+  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listReconciledJobs(workspaceRoot), options));
   const maxJobs = options.maxJobs ?? DEFAULT_MAX_STATUS_JOBS;
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
@@ -240,8 +315,8 @@ export function buildStatusSnapshot(cwd, options = {}) {
 }
 
 export function buildSingleJobSnapshot(cwd, reference, options = {}) {
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  const workspaceRoot = resolveJobWorkspace(cwd, reference);
+  const jobs = sortJobsNewestFirst(listReconciledJobs(workspaceRoot));
   const selected = matchJobReference(jobs, reference);
   if (!selected) {
     throw new Error(`No job found for "${reference}". Run /codex:status to inspect known jobs.`);
@@ -254,8 +329,9 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 }
 
 export function resolveResultJob(cwd, reference) {
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
+  const workspaceRoot = resolveJobWorkspace(cwd, reference);
+  const allJobs = listReconciledJobs(workspaceRoot);
+  const jobs = sortJobsNewestFirst(reference ? allJobs : filterJobsForCurrentSession(allJobs));
   const selected = matchJobReference(
     jobs,
     reference,
@@ -279,7 +355,7 @@ export function resolveResultJob(cwd, reference) {
 }
 
 export function resolveCancelableJob(cwd, reference, options = {}) {
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const workspaceRoot = resolveJobWorkspace(cwd, reference);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
   const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
 
